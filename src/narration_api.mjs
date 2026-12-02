@@ -33,11 +33,17 @@ export function registerNarrationApi(app, jsonParser) {
     }
   };
 
+  app.get("/api/narrations/settings", authenticateApiKey, (_req, res) => {
+    const options = validateTransformationRequest("Narration", "echo");
+    res.json({ voices: options.availableVoices, languages: options.availableLanguages,
+      defaults: { voice: "echo", language: "", sanitize: false } });
+  });
+
   app.post("/api/narrations", authenticateApiKey, jsonParser, (req, res) => {
-    const { jobId, content, voice = "echo" } = req.body || {};
-    const validation = validateTransformationRequest("Narration", voice);
-    if (!validID(jobId) || typeof content !== "string" || !content.trim() || !validation.isValid) {
-      return res.status(400).json({ error: "Invalid narration request or voice" });
+    const { jobId, content, voice = "echo", language = "", sanitize = false } = req.body || {};
+    const validation = validateTransformationRequest("Narration", voice, language);
+    if (!validID(jobId) || typeof content !== "string" || !content.trim() || typeof sanitize !== "boolean" || !validation.isValid) {
+      return res.status(400).json({ error: "Invalid narration request or settings" });
     }
     try {
       const previous = load(jobId);
@@ -47,7 +53,7 @@ export function registerNarrationApi(app, jsonParser) {
       fs.mkdirSync(path.join(dir, "working", "audio"), { recursive: true });
       fs.mkdirSync(path.join(dir, "done"), { recursive: true });
       fs.writeFileSync(path.join(dir, "working", "text", "complete.txt"), content, { mode: 0o600 });
-      const job = { id: jobId, status: "running", phase: "speech", progress: 0, voice, error: "", remainingSeconds: null };
+      const job = { id: jobId, status: "running", phase: sanitize ? "sanitizing" : language ? "translating" : "speech", progress: 0, voice, language: language || "", sanitize, error: "", remainingSeconds: null };
       save(job);
       const startedAt = Date.now();
       let total = 0;
@@ -63,6 +69,8 @@ export function registerNarrationApi(app, jsonParser) {
           WORKING_DIR: path.relative(process.cwd(), path.join(dir, "working")),
           DONE_DIR: path.relative(process.cwd(), path.join(dir, "done")),
           NARRATION_VOICE: voice,
+          NARRATION_LANGUAGE: language || "",
+          NARRATION_SANITIZE: sanitize ? "1" : "0",
           INTERACTIVE_WORKER: "1",
         },
         detached: true,
@@ -76,7 +84,13 @@ export function registerNarrationApi(app, jsonParser) {
           if (line.includes("Saved audio:") || line.includes("Reusing audio:")) completed++;
           try {
             const message = JSON.parse(line);
-            if (message.type === "NARRATION_CONCATENATING") {
+            if (message.type === "NARRATION_PHASE") {
+              job.phase = message.phase;
+              total = 0;
+              job.remainingSeconds = null;
+              if (job.phase === "translating") job.progress = sanitize ? 15 : 0;
+              if (job.phase === "speech") job.progress = (sanitize ? 15 : 0) + (language ? 20 : 0);
+            } else if (message.type === "NARRATION_CONCATENATING") {
               job.phase = "concatenating";
               job.progress = 95;
               job.remainingSeconds = null;
@@ -85,7 +99,8 @@ export function registerNarrationApi(app, jsonParser) {
             }
           } catch { /* Human-readable worker output is not a status message. */ }
           if (job.phase === "speech" && total > 0) {
-            job.progress = Math.min(94, Math.floor(completed / total * 94));
+            const offset = (sanitize ? 15 : 0) + (language ? 20 : 0);
+            job.progress = Math.min(94, offset + Math.floor(completed / total * (94 - offset)));
             job.remainingSeconds = completed > 0 && completed < total
               ? Math.max(1, Math.ceil((Date.now() - startedAt) / 1000 / completed * (total - completed))) : null;
           }
@@ -95,7 +110,8 @@ export function registerNarrationApi(app, jsonParser) {
       child.stderr.on("data", (data) => { stderr = (stderr + data.toString()).slice(-2000); });
       const finish = (error) => {
         if (!active.delete(jobId)) return;
-        const output = path.join(dir, "done", "Narration", "Narration.mp3");
+        const outputFolder = language ? `Narration_${language}` : "Narration";
+        const output = path.join(dir, "done", outputFolder, `${outputFolder}.mp3`);
         const size = fs.existsSync(output) ? fs.statSync(output).size : 0;
         job.status = !error && size > 0 ? "completed" : "failed";
         job.phase = job.status;
@@ -128,7 +144,8 @@ export function registerNarrationApi(app, jsonParser) {
       if (!job) return res.status(404).json({ error: "Narration not found" });
       if (job.status !== "completed") return res.status(409).json({ error: "The full MP3 is not ready" });
       res.type("audio/mpeg");
-      return res.download(path.join(directory(job.id), "done", "Narration", "Narration.mp3"), "narration.mp3");
+      const outputFolder = job.language ? `Narration_${job.language}` : "Narration";
+      return res.download(path.join(directory(job.id), "done", outputFolder, `${outputFolder}.mp3`), "narration.mp3");
     } catch { return res.status(500).json({ error: "Could not read finished narration" }); }
   });
 }
