@@ -11,11 +11,15 @@ All routes use the existing `X-API-Key` authentication:
   existing transformation validator, plus `defaults: {voice: "echo", language: "", sanitize: false}`.
   This static route is registered before the `:id` status route.
 - `POST /api/narrations`: JSON up to 8 MiB with `jobId` (32 lowercase hexadecimal
-  characters), `content` (whole nonempty document), `voice` (existing voice, default
+  characters), either `content` (whole nonempty document) or `url` (public HTTP(S)
+  web page), `voice` (existing voice, default
   `echo`), optional `language` (translation target, default no translation), and
   `sanitize` (boolean, default false). Settings are validated by the existing validator.
   HTTP 202 after preparing/persisting the job. Reusing an ID returns the same
   job rather than creating another paid narration.
+  URL requests are fetched server-side with redirects and addresses checked against
+  private networks. Extraction uses the existing 100,000-character limit; status
+  includes `title` and `truncated` for URL jobs. URL fetching currently requires IPv4.
 - `GET /api/narrations/:id`: status, phase, progress, optional remaining-time estimate;
   finished jobs include `fileSize`. Also returns selected `voice`, `language`, and `sanitize`.
   Phases include `sanitizing`, `translating`, `speech`, and `concatenating` as appropriate.

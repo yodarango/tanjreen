@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { authenticateApiKey } from "./middleware/apiKey.mjs";
 import { validateTransformationRequest } from "./utils/validate.mjs";
+import { extractTextFromUrl } from "./utils/scrape.mjs";
 
 // Separate API workspace: never touches interactive uploads, cleanup, or library transfer.
 export function registerNarrationApi(app, jsonParser) {
@@ -39,21 +40,29 @@ export function registerNarrationApi(app, jsonParser) {
       defaults: { voice: "echo", language: "", sanitize: false } });
   });
 
-  app.post("/api/narrations", authenticateApiKey, jsonParser, (req, res) => {
-    const { jobId, content, voice = "echo", language = "", sanitize = false } = req.body || {};
+  app.post("/api/narrations", authenticateApiKey, jsonParser, async (req, res) => {
+    const { jobId, content, url, voice = "echo", language = "", sanitize = false } = req.body || {};
     const validation = validateTransformationRequest("Narration", voice, language);
-    if (!validID(jobId) || typeof content !== "string" || !content.trim() || typeof sanitize !== "boolean" || !validation.isValid) {
+    if (!validID(jobId) || (typeof content === "string" && !!content.trim()) === (typeof url === "string" && !!url.trim()) || (url && (typeof url !== "string" || url.length > 4096)) || typeof sanitize !== "boolean" || !validation.isValid) {
       return res.status(400).json({ error: "Invalid narration request or settings" });
     }
     try {
       const previous = load(jobId);
       if (previous) return res.status(202).json(previous);
+      let scraped = null;
+      if (url) {
+        try { scraped = await extractTextFromUrl(url, { safeNetwork: true }); }
+        catch (error) { console.error("Narration link extraction failed:", error.message); return res.status(400).json({ error: "Could not extract a public web page from this link" }); }
+      }
+      // A concurrent retry may have created the same job while scraping.
+      const existing = load(jobId);
+      if (existing) return res.status(202).json(existing);
       const dir = directory(jobId);
       fs.mkdirSync(path.join(dir, "working", "text"), { recursive: true, mode: 0o700 });
       fs.mkdirSync(path.join(dir, "working", "audio"), { recursive: true });
       fs.mkdirSync(path.join(dir, "done"), { recursive: true });
-      fs.writeFileSync(path.join(dir, "working", "text", "complete.txt"), content, { mode: 0o600 });
-      const job = { id: jobId, status: "running", phase: sanitize ? "sanitizing" : language ? "translating" : "speech", progress: 0, voice, language: language || "", sanitize, error: "", remainingSeconds: null };
+      fs.writeFileSync(path.join(dir, "working", "text", "complete.txt"), scraped ? scraped.text : content, { mode: 0o600 });
+      const job = { id: jobId, status: "running", phase: sanitize ? "sanitizing" : language ? "translating" : "speech", progress: 0, voice, language: language || "", sanitize, error: "", remainingSeconds: null, ...(scraped ? { title: scraped.title, truncated: scraped.truncated } : {}) };
       save(job);
       const startedAt = Date.now();
       let total = 0;
